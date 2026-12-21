@@ -52,7 +52,11 @@ st.markdown("""
 # =====================================================================
 # CONFIG / CONSTANTS
 # =====================================================================
-API_KEY = st.secrets["TMDB_API_KEY"]
+if "TMDB_API_KEY" not in st.secrets:
+    st.error("TMDB API key is missing. Add TMDB_API_KEY in Streamlit Secrets.")
+    st.stop()
+
+API_KEY = str(st.secrets["TMDB_API_KEY"]).strip()
 
 GENRE_LIST = [
     "Any", "Action", "Adventure", "Animation", "Comedy", "Crime",
@@ -73,8 +77,12 @@ PLACEHOLDER_IMAGE = "https://via.placeholder.com/500x750?text=No+Image"
 # =====================================================================
 # LOAD YOUR TRAINED DATA
 # =====================================================================
-movies_dict = pickle.load(open("movies_dict.pkl", "rb"))
-similarity = pickle.load(open('similarity_matrix.pkl', 'rb'))
+with open("movies_dict.pkl", "rb") as file:
+    movies_dict = pickle.load(file)
+
+with open("similarity_matrix.pkl", "rb") as file:
+    similarity = pickle.load(file)
+
 movies = pd.DataFrame(movies_dict)
 
 # =====================================================================
@@ -94,40 +102,54 @@ movie_count = st.sidebar.slider(
 # DATA FETCHING
 # =====================================================================
 
-@st.cache_data(show_spinner=False)
-def fetch_movie_info(movie_id, title):
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={API_KEY}"
+class TMDBError(Exception):
+    """A TMDB request failed. The message is safe to show (no API key)."""
+
+
+def tmdb_get(path, **params):
+    params["api_key"] = API_KEY
 
     try:
-
-        response = requests.get(url, timeout=25)
-        print("TMDB STATUS:", response.status_code)
-        print("TMDB RESPONSE:", response.text[:500])
-        response.raise_for_status()
-        data = response.json()
-
-        if data.get("poster_path"):
-            poster_url = "https://image.tmdb.org/t/p/w500" + data["poster_path"]
-        else:
-            poster_url = PLACEHOLDER_IMAGE
-
-        genre_names = []
-        for genre in data.get("genres", []):
-            genre_names.append(genre["name"])
-
-        movie = {
-            "movie_id": movie_id,
-            "title": title,
-            "poster": poster_url,
-            "overview": data.get("overview") or "No description available.",
-            "release_date": data.get("release_date") or "Unknown",
-            "rating": data.get("vote_average", 0),
-            "genres": genre_names,
-        }
-        return movie
-
+        response = requests.get(
+            f"https://api.themoviedb.org/3{path}", params=params, timeout=10
+        )
     except requests.exceptions.RequestException as error:
-        print(f"Failed to fetch info for movie {movie_id}: {error}")
+        # The raw error text contains the full URL, so hide the key.
+        detail = str(error).replace(API_KEY, "***")
+        message = f"Could not reach TMDB ({type(error).__name__}): {detail}"
+        print(message)
+        raise TMDBError(message) from None
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+
+    if response.status_code != 200 or data is None:
+        reason = (data or {}).get("status_message") or "Unexpected response"
+        message = f"TMDB returned HTTP {response.status_code}: {reason}"
+        print(message)
+        raise TMDBError(message)
+
+    return data
+
+
+def poster_url_for(poster_path):
+    if poster_path:
+        return "https://image.tmdb.org/t/p/w500" + poster_path
+    return PLACEHOLDER_IMAGE
+
+
+# Cached functions raise on failure, so failures are never cached.
+@st.cache_data(show_spinner=False)
+def fetch_movie_data(movie_id):
+    return tmdb_get(f"/movie/{movie_id}")
+
+
+def fetch_movie_info(movie_id, title):
+    try:
+        data = fetch_movie_data(movie_id)
+    except TMDBError as error:
         return {
             "movie_id": movie_id,
             "title": title,
@@ -136,81 +158,100 @@ def fetch_movie_info(movie_id, title):
             "release_date": "Unknown",
             "rating": 0,
             "genres": [],
+            "error": str(error),
         }
+
+    return {
+        "movie_id": movie_id,
+        "title": title,
+        "poster": poster_url_for(data.get("poster_path")),
+        "overview": data.get("overview") or "No description available.",
+        "release_date": data.get("release_date") or "Unknown",
+        "rating": data.get("vote_average", 0),
+        "genres": [genre["name"] for genre in data.get("genres", [])],
+    }
 
 
 @st.cache_data(show_spinner=False)
+def fetch_videos(movie_id):
+    return tmdb_get(f"/movie/{movie_id}/videos").get("results", [])
+
+
 def fetch_trailer_url(movie_id):
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos?api_key={API_KEY}"
-
     try:
-        response = requests.get(url, timeout=25)
-        response.raise_for_status()
-        videos = response.json().get("results", [])
+        videos = fetch_videos(movie_id)
+    except TMDBError:
+        return None
 
-        for video in videos:
-            if video.get("type") == "Trailer" and video.get("site") == "YouTube":
-                return f"https://www.youtube.com/watch?v={video['key']}"
-
-    except requests.exceptions.RequestException as error:
-        print(f"Failed to fetch trailer for movie {movie_id}: {error}")
+    for video in videos:
+        if video.get("type") == "Trailer" and video.get("site") == "YouTube":
+            return f"https://www.youtube.com/watch?v={video['key']}"
 
     return None
 
 
+def card_from_result(raw_movie, genres):
+    return {
+        "movie_id": raw_movie["id"],
+        "title": raw_movie["title"],
+        "poster": poster_url_for(raw_movie.get("poster_path")),
+        "overview": raw_movie.get("overview") or "No description available.",
+        "release_date": raw_movie.get("release_date") or "Unknown",
+        "rating": raw_movie.get("vote_average", 0),
+        "genres": genres,
+    }
+
 
 @st.cache_data(show_spinner=False, ttl=300)
 def fetch_top_recommended_movies(min_rating=0.0, count=10):
-    url = f"https://api.themoviedb.org/3/movie/popular?api_key={API_KEY}"
+    movie_list = []
 
-    try:
-        movie_list = []
-        page = 1
+    for page in range(1, 6):
+        raw_movies = tmdb_get("/movie/popular", page=page).get("results", [])
 
-        while len(movie_list) < count and page <= 2:
-            response = requests.get(
-                url + f"&page={page}",
-                timeout=25
-            )
-            response.raise_for_status()
+        if not raw_movies:
+            break
 
-            raw_movies = response.json().get("results", [])
+        for raw_movie in raw_movies:
+            if raw_movie.get("vote_average", 0) < min_rating:
+                continue
 
-            for raw_movie in raw_movies:
-                rating = raw_movie.get("vote_average", 0)
+            movie_list.append(card_from_result(raw_movie, []))
 
-                if rating < min_rating:
-                    continue
+            if len(movie_list) == count:
+                return movie_list
 
-                poster_path = raw_movie.get("poster_path")
+    return movie_list
 
-                poster_url = (
-                    "https://image.tmdb.org/t/p/w500" + poster_path
-                    if poster_path
-                    else PLACEHOLDER_IMAGE
-                )
 
-                movie_list.append({
-                    "movie_id": raw_movie["id"],
-                    "title": raw_movie["title"],
-                    "poster": poster_url,
-                    "overview": raw_movie.get("overview") or "No description available.",
-                    "release_date": raw_movie.get("release_date") or "Unknown",
-                    "rating": rating,
-                    "genres": []
-                })
+@st.cache_data(show_spinner=False, ttl=300)
+def fetch_popular_movies_by_genre(genre_name, min_rating=0.0, count=10):
+    genre_id = GENRE_NAME_TO_ID.get(genre_name)
 
-                if len(movie_list) == count:
-                    break
-
-            page += 1
-
-        return movie_list
-
-    except requests.exceptions.RequestException as error:
-        print(f"Failed to fetch top movies: {error}")
+    if genre_id is None:
         return []
 
+    movie_list = []
+
+    for page in range(1, 6):
+        raw_movies = tmdb_get(
+            "/discover/movie",
+            page=page,
+            with_genres=genre_id,
+            sort_by="popularity.desc",
+            **{"vote_average.gte": min_rating},
+        ).get("results", [])
+
+        if not raw_movies:
+            break
+
+        for raw_movie in raw_movies:
+            movie_list.append(card_from_result(raw_movie, [genre_name]))
+
+            if len(movie_list) == count:
+                return movie_list
+
+    return movie_list
 
 
 # =====================================================================
@@ -227,6 +268,7 @@ def get_similar_movies(selected_title, genre_filter="Any", min_rating=0.0, count
     candidates = scored_movies[1:61]
 
     matching_movies = []
+    tmdb_error = None
 
     for index, _score in candidates:
         movie_id = movies.iloc[index].movie_id
@@ -236,6 +278,13 @@ def get_similar_movies(selected_title, genre_filter="Any", min_rating=0.0, count
             continue
 
         movie = fetch_movie_info(movie_id, title)
+        error = movie.get("error")
+        tmdb_error = error or tmdb_error
+
+        # If TMDB itself is failing, filtering 60 candidates is pointless.
+        filtering = genre_filter != "Any" or min_rating > 0
+        if error and "HTTP 404" not in error and filtering:
+            break
 
         if genre_filter != "Any" and genre_filter not in movie["genres"]:
             continue
@@ -248,7 +297,7 @@ def get_similar_movies(selected_title, genre_filter="Any", min_rating=0.0, count
         if len(matching_movies) == count:
             break
 
-    return matching_movies
+    return matching_movies, tmdb_error
 
 
 # =====================================================================
@@ -298,7 +347,8 @@ def show_movie_grid(movie_list):
                         st.write(f"**Genres:** {', '.join(movie['genres'])}")
                     st.write(movie["overview"])
 
-                    trailer_url = fetch_trailer_url(movie["movie_id"])
+                    # Skip the trailer request if TMDB already failed for this movie.
+                    trailer_url = None if movie.get("error") else fetch_trailer_url(movie["movie_id"])
                     if trailer_url:
                         st.video(trailer_url)
                     else:
@@ -312,16 +362,19 @@ def show_movie_grid(movie_list):
 
 st.subheader("🔥 Top Recommended Movies")
 
-with st.spinner("Loading top recommended movies..."):
-    top_movies = fetch_top_recommended_movies(
-        min_rating=min_rating,
-        count=movie_count
-    )
-
-if top_movies:
-    show_movie_grid(top_movies)
+try:
+    with st.spinner("Loading top recommended movies..."):
+        top_movies = fetch_top_recommended_movies(
+            min_rating=min_rating,
+            count=movie_count
+        )
+except TMDBError as error:
+    st.error(str(error))
 else:
-    st.warning("No popular movies found. Try lowering the minimum rating.")
+    if top_movies:
+        show_movie_grid(top_movies)
+    else:
+        st.warning("No popular movies found. Try lowering the minimum rating.")
 
 st.divider()
 
@@ -333,19 +386,23 @@ st.divider()
 if selected_genre != "Any":
     st.subheader(f"Top {selected_genre} Movies")
 
-    with st.spinner(f"Loading {selected_genre} movies..."):
-        genre_movies = fetch_popular_movies_by_genre(
-            selected_genre,
-            min_rating=min_rating
-        )
-
-    if genre_movies:
-        show_movie_grid(genre_movies)
+    try:
+        with st.spinner(f"Loading {selected_genre} movies..."):
+            genre_movies = fetch_popular_movies_by_genre(
+                selected_genre,
+                min_rating=min_rating,
+                count=movie_count
+            )
+    except TMDBError as error:
+        st.error(str(error))
     else:
-        st.warning(
-            f"No {selected_genre} movies found matching "
-            f"your minimum rating of {min_rating}⭐."
-        )
+        if genre_movies:
+            show_movie_grid(genre_movies)
+        else:
+            st.warning(
+                f"No {selected_genre} movies found matching "
+                f"your minimum rating of {min_rating}⭐."
+            )
 
     st.divider()
     st.subheader("Or get recommendations based on a movie you like")
@@ -358,17 +415,21 @@ if selected_genre != "Any":
 selected_movie = st.selectbox("What do you like?", movies["title"].values)
 
 with st.spinner("Finding movies for you..."):
-    recommended_movies = get_similar_movies(
+    recommended_movies, tmdb_error = get_similar_movies(
         selected_movie,
         genre_filter=selected_genre,
         min_rating=min_rating
     )
 
+if tmdb_error:
+    st.error(tmdb_error)
+
 if not recommended_movies:
-    st.warning(
-        "No recommendations matched your filters. "
-        "Try lowering the rating requirement or changing the genre."
-    )
+    if not tmdb_error:
+        st.warning(
+            "No recommendations matched your filters. "
+            "Try lowering the rating requirement or changing the genre."
+        )
 else:
     if selected_genre != "Any" or min_rating > 0:
         if len(recommended_movies) < 10:
