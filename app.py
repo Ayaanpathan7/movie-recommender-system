@@ -93,7 +93,10 @@ def fetch_movie_info(movie_id, title):
     url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={API_KEY}"
 
     try:
+
         response = requests.get(url, timeout=25)
+        print("TMDB STATUS:", response.status_code)
+        print("TMDB RESPONSE:", response.text[:500])
         response.raise_for_status()
         data = response.json()
 
