@@ -82,7 +82,13 @@ movies = pd.DataFrame(movies_dict)
 # =====================================================================
 st.sidebar.header("⚙️ Search Filters")
 min_rating = st.sidebar.slider("Minimum Rating ⭐", min_value=0.0, max_value=10.0, value=0.0, step=0.5)
-
+movie_count = st.sidebar.slider(
+    "Number of movies to recommend 🎬",
+    min_value=5,
+    max_value=30,
+    value=10,
+    step=5
+)
 
 # =====================================================================
 # DATA FETCHING
@@ -328,7 +334,8 @@ with st.spinner("Finding movies for you..."):
     recommended_movies = get_similar_movies(
         selected_movie,
         genre_filter=selected_genre,
-        min_rating=min_rating
+        min_rating=min_rating,
+        count=movie_count
     )
 
 if not recommended_movies:
