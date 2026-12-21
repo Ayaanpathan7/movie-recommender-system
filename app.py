@@ -158,47 +158,59 @@ def fetch_trailer_url(movie_id):
     return None
 
 
-@st.cache_data(show_spinner=False, ttl=300)
-def fetch_popular_movies_by_genre(genre_name, min_rating=0.0, count=10):
-    genre_id = GENRE_NAME_TO_ID.get(genre_name)
-    if genre_id is None:
-        return []
 
-    url = (
-        f"https://api.themoviedb.org/3/discover/movie"
-        f"?api_key={API_KEY}&with_genres={genre_id}"
-        f"&vote_average.gte={min_rating}&sort_by=popularity.desc&page=1"
-    )
+@st.cache_data(show_spinner=False, ttl=300)
+def fetch_top_recommended_movies(min_rating=0.0, count=10):
+    url = f"https://api.themoviedb.org/3/movie/popular?api_key={API_KEY}"
 
     try:
-        response = requests.get(url, timeout=25)
-        response.raise_for_status()
-        raw_movies = response.json().get("results", [])[:count]
-
         movie_list = []
-        for raw_movie in raw_movies:
-            if raw_movie.get("poster_path"):
-                poster_url = "https://image.tmdb.org/t/p/w500" + raw_movie["poster_path"]
-            else:
-                poster_url = PLACEHOLDER_IMAGE
+        page = 1
 
-            movie = {
-                "movie_id": raw_movie["id"],
-                "title": raw_movie["title"],
-                "poster": poster_url,
-                "overview": raw_movie.get("overview") or "No description available.",
-                "release_date": raw_movie.get("release_date") or "Unknown",
-                "rating": raw_movie.get("vote_average", 0),
-                "genres": [genre_name],
-            }
-            movie_list.append(movie)
+        while len(movie_list) < count and page <= 2:
+            response = requests.get(
+                url + f"&page={page}",
+                timeout=25
+            )
+            response.raise_for_status()
+
+            raw_movies = response.json().get("results", [])
+
+            for raw_movie in raw_movies:
+                rating = raw_movie.get("vote_average", 0)
+
+                if rating < min_rating:
+                    continue
+
+                poster_path = raw_movie.get("poster_path")
+
+                poster_url = (
+                    "https://image.tmdb.org/t/p/w500" + poster_path
+                    if poster_path
+                    else PLACEHOLDER_IMAGE
+                )
+
+                movie_list.append({
+                    "movie_id": raw_movie["id"],
+                    "title": raw_movie["title"],
+                    "poster": poster_url,
+                    "overview": raw_movie.get("overview") or "No description available.",
+                    "release_date": raw_movie.get("release_date") or "Unknown",
+                    "rating": rating,
+                    "genres": []
+                })
+
+                if len(movie_list) == count:
+                    break
+
+            page += 1
 
         return movie_list
 
     except requests.exceptions.RequestException as error:
-        print(f"Failed to discover {genre_name} movies: {error}")
-        st.session_state["last_error"] = str(error)
+        print(f"Failed to fetch top movies: {error}")
         return []
+
 
 
 # =====================================================================
@@ -294,10 +306,25 @@ def show_movie_grid(movie_list):
 
                 st.markdown("</div>", unsafe_allow_html=True)
 
-
 # =====================================================================
-# UI: GENRE BROWSING
-# =====================================================================+66
+# UI: TOP RECOMMENDED MOVIES
+# =====================================================================
+
+st.subheader("🔥 Top Recommended Movies")
+
+with st.spinner("Loading top recommended movies..."):
+    top_movies = fetch_top_recommended_movies(
+        min_rating=min_rating,
+        count=movie_count
+    )
+
+if top_movies:
+    show_movie_grid(top_movies)
+else:
+    st.warning("No popular movies found. Try lowering the minimum rating.")
+
+st.divider()
+
 
 # =====================================================================
 # UI: GENRE BROWSING
@@ -334,8 +361,7 @@ with st.spinner("Finding movies for you..."):
     recommended_movies = get_similar_movies(
         selected_movie,
         genre_filter=selected_genre,
-        min_rating=min_rating,
-        count=movie_count
+        min_rating=min_rating
     )
 
 if not recommended_movies:
